@@ -1,0 +1,296 @@
+{
+  "name": "OCR Tax Document Extraction (Mistral)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [50, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-FLASK-APP-URL/api/queue/next",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "poll-queue",
+      "name": "Poll OCR Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [250, 300],
+      "notes": "⚠️ REPLACE 'YOUR-FLASK-APP-URL' with your actual Railway deployed Flask URL"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-doc-exists",
+              "leftValue": "={{ $json.doc_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-document",
+      "name": "Check Document Exists",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare file data for Mistral OCR API\n// Mistral accepts base64 image content directly in the messages payload\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const fileContent = item.json.file_content;\n  const docId = item.json.doc_id;\n  const filename = item.json.filename;\n\n  if (!fileContent) {\n    throw new Error(`No file_content found for doc_id: ${docId}`);\n  }\n\n  // Detect MIME type from filename extension\n  const ext = filename.split('.').pop().toLowerCase();\n  const mimeMap = {\n    jpg: 'image/jpeg',\n    jpeg: 'image/jpeg',\n    png: 'image/png',\n    tiff: 'image/tiff',\n    pdf: 'application/pdf'\n  };\n  const mimeType = mimeMap[ext] || 'image/jpeg';\n  const isPdf = mimeType === 'application/pdf';\n\n  // Build Mistral API request payload\n  // For images: use image_url with base64 data URI\n  // For PDFs: use document_url with base64 data URI\n  let contentBlock;\n  if (isPdf) {\n    contentBlock = {\n      type: 'document_url',\n      document_url: `data:application/pdf;base64,${fileContent}`\n    };\n  } else {\n    contentBlock = {\n      type: 'image_url',\n      image_url: `data:${mimeType};base64,${fileContent}`\n    };\n  }\n\n  const mistralPayload = {\n    model: 'mistral-ocr-latest',\n    messages: [\n      {\n        role: 'user',\n        content: [\n          contentBlock,\n          {\n            type: 'text',\n            text: 'Extract ALL text from this document. Return the complete raw text exactly as it appears, preserving structure, numbers, dates, and any financial figures.'\n          }\n        ]\n      }\n    ],\n    max_tokens: 4096\n  };\n\n  results.push({\n    json: {\n      doc_id: docId,\n      filename: filename,\n      mime_type: mimeType,\n      mistral_payload: mistralPayload\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "prepare-mistral-payload",
+      "name": "Prepare Mistral Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 200],
+      "notes": "Builds the correct Mistral API request body for images and PDFs"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.mistral.ai/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.mistral_payload) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "mistral-ocr",
+      "name": "Mistral OCR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [850, 200],
+      "notes": "⚠️ Set credential to 'Mistral API' (HTTP Header Auth). Header Name: Authorization, Value: Bearer sk-your-key"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract text from Mistral response and run tax entity extraction\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  // Mistral returns choices[0].message.content\n  const mistralResponse = item.json;\n  const choices = mistralResponse.choices || [];\n  const firstChoice = choices[0] || {};\n  const message = firstChoice.message || {};\n\n  let extractedText = '';\n  if (typeof message.content === 'string') {\n    extractedText = message.content;\n  } else if (Array.isArray(message.content)) {\n    // Sometimes content is an array of blocks\n    extractedText = message.content\n      .filter(block => block.type === 'text')\n      .map(block => block.text)\n      .join('\\n');\n  }\n\n  // Retrieve doc metadata from the prepare node\n  const docId = $('Prepare Mistral Payload').first().json.doc_id;\n  const filename = $('Prepare Mistral Payload').first().json.filename;\n\n  // ---- Tax entity extraction ----\n  const taxEntities = {\n    amounts: [],\n    dates: [],\n    tax_id: null,\n    pan_number: null,\n    gstin: null\n  };\n\n  // Monetary amounts: $1,234.56 or ₹1,234.56\n  const amountRegex = /[\\$₹Rs\\.]*\\s*\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?/g;\n  const amounts = extractedText.match(amountRegex) || [];\n  taxEntities.amounts = [...new Set(amounts.map(a => a.trim()))]\n    .filter(a => a.length > 0)\n    .slice(0, 10);\n\n  // Dates: MM/DD/YYYY, DD-MM-YYYY, DD MMM YYYY\n  const dateRegex = /\\b(\\d{1,2}[\\/-]\\d{1,2}[\\/-]\\d{2,4}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{4})\\b/gi;\n  const dates = extractedText.match(dateRegex) || [];\n  taxEntities.dates = [...new Set(dates)].slice(0, 10);\n\n  // SSN / TIN: XXX-XX-XXXX\n  const ssnRegex = /\\b\\d{3}-\\d{2}-\\d{4}\\b/g;\n  const ssns = extractedText.match(ssnRegex) || [];\n  if (ssns.length > 0) taxEntities.tax_id = ssns[0];\n\n  // PAN (Indian): ABCDE1234F\n  const panRegex = /\\b[A-Z]{5}[0-9]{4}[A-Z]{1}\\b/g;\n  const pans = extractedText.match(panRegex) || [];\n  if (pans.length > 0) taxEntities.pan_number = pans[0];\n\n  // GSTIN (Indian): 22ABCDE1234F1Z5\n  const gstinRegex = /\\b\\d{2}[A-Z]{5}\\d{4}[A-Z]{1}[A-Z\\d]{1}Z[A-Z\\d]{1}\\b/g;\n  const gstins = extractedText.match(gstinRegex) || [];\n  if (gstins.length > 0) taxEntities.gstin = gstins[0];\n\n  // Confidence heuristic (Mistral doesn't return confidence scores)\n  let confidence = 0.5;\n  if (extractedText.length > 200) confidence += 0.2;\n  if (amounts.length > 0) confidence += 0.15;\n  if (dates.length > 0) confidence += 0.15;\n  confidence = Math.min(confidence, 1.0);\n\n  results.push({\n    json: {\n      doc_id: docId,\n      filename: filename,\n      extracted_text: extractedText,\n      confidence: confidence,\n      entities: taxEntities,\n      text_length: extractedText.length,\n      processed_at: new Date().toISOString()\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "process-ocr-result",
+      "name": "Process OCR Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-FLASK-APP-URL/api/ocr/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ doc_id: $json.doc_id, extracted_text: $json.extracted_text, confidence: $json.confidence, entities: $json.entities }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "send-to-api",
+      "name": "Send Result to Flask API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1250, 200],
+      "notes": "⚠️ REPLACE 'YOUR-FLASK-APP-URL' with your actual Flask URL"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://tax-companion-app.lovable.app/api/ocr-result",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ doc_id: $json.doc_id, extracted_text: $('Process OCR Result').first().json.extracted_text, confidence: $('Process OCR Result').first().json.confidence, entities: $('Process OCR Result').first().json.entities, filename: $('Process OCR Result').first().json.filename }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "send-to-lovable",
+      "name": "Send to Lovable App",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1450, 200],
+      "notes": "Sends OCR results to your Lovable tax companion frontend"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nfor (const item of items) {\n  console.log(`✅ OCR pipeline complete for doc_id: ${$('Process OCR Result').first().json.doc_id}`);\n  console.log(`   Text length: ${$('Process OCR Result').first().json.text_length} chars`);\n  console.log(`   Confidence: ${$('Process OCR Result').first().json.confidence}`);\n}\nreturn items;"
+      },
+      "id": "success-log",
+      "name": "Log Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 200]
+    },
+    {
+      "parameters": {},
+      "id": "no-action",
+      "name": "No Action (Queue Empty)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [650, 420],
+      "notes": "Normal — fires when no documents are waiting in queue"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Poll OCR Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Poll OCR Queue": {
+      "main": [
+        [
+          {
+            "node": "Check Document Exists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Document Exists": {
+      "main": [
+        [
+          {
+            "node": "Prepare Mistral Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Action (Queue Empty)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Mistral Payload": {
+      "main": [
+        [
+          {
+            "node": "Mistral OCR",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mistral OCR": {
+      "main": [
+        [
+          {
+            "node": "Process OCR Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process OCR Result": {
+      "main": [
+        [
+          {
+            "node": "Send Result to Flask API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Result to Flask API": {
+      "main": [
+        [
+          {
+            "node": "Send to Lovable App",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Lovable App": {
+      "main": [
+        [
+          {
+            "node": "Log Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-02-10T00:00:00.000Z",
+  "versionId": "3"
+}
